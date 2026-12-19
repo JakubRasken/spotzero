@@ -135,6 +135,10 @@ final class PlaybackMonitor {
     private var pendingVolume: Int?
     private var isSendingVolume = false
 
+    weak var appBeforePopover: NSRunningApplication?
+    private var suppressSpotifyUntil: Date = .distantPast
+    private var restoreAppAfterSuppress: NSRunningApplication?
+
     private init() {
         artworkCache.countLimit = 30
     }
@@ -167,6 +171,18 @@ final class PlaybackMonitor {
             self,
             selector: #selector(handleAppTerminated(_:)),
             name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil
+        )
+        ws.addObserver(
+            self,
+            selector: #selector(handleSpotifyAutoFocus(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        ws.addObserver(
+            self,
+            selector: #selector(handleSpotifyAutoFocus(_:)),
+            name: NSWorkspace.didUnhideApplicationNotification,
             object: nil
         )
 
@@ -277,6 +293,33 @@ final class PlaybackMonitor {
             publish(TrackState())
         } else if app.bundleIdentifier == Self.musicBundleID && state.source == .appleMusic {
             publish(TrackState())
+        }
+    }
+
+    @objc private func handleSpotifyAutoFocus(_ note: Notification) {
+        guard Date() < suppressSpotifyUntil,
+              let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == Self.spotifyBundleID else { return }
+        hideSpotifyAndRestoreFocus(app)
+    }
+
+    private func hideSpotifyAndRestoreFocus(_ spotifyApp: NSRunningApplication? = nil) {
+        let target = spotifyApp ?? NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotifyBundleID).first
+        target?.hide()
+        if let restore = restoreAppAfterSuppress,
+           !restore.isTerminated,
+           restore.bundleIdentifier != Self.spotifyBundleID,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.spotifyBundleID {
+            restore.activate(options: [])
+        }
+    }
+
+    private func scheduleSpotifyHidePass(delays: [TimeInterval]) {
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, Date() < self.suppressSpotifyUntil else { return }
+                self.hideSpotifyAndRestoreFocus()
+            }
         }
     }
 
@@ -449,6 +492,7 @@ final class PlaybackMonitor {
     }
 
     func openActivePlayer() {
+        suppressSpotifyUntil = .distantPast
         let bundleID = (state.source == .appleMusic && !isSpotifyRunning() && isMusicRunning())
             ? Self.musicBundleID
             : Self.spotifyBundleID
@@ -461,24 +505,58 @@ final class PlaybackMonitor {
 
     func playPlaylist(uri: String) {
         let safeURI = uri.replacingOccurrences(of: "\"", with: "")
+        let spotifyWasFrontmost =
+            (appBeforePopover?.bundleIdentifier == Self.spotifyBundleID)
+            || (NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.spotifyBundleID)
+
+        if !spotifyWasFrontmost {
+            if let prev = appBeforePopover, prev.bundleIdentifier != Self.spotifyBundleID {
+                restoreAppAfterSuppress = prev
+            } else {
+                restoreAppAfterSuppress = nil
+            }
+            // Spotify's SPPlayTrackScriptCommand unconditionally activates/shows its main window.
+            // Suppress and re-hide Spotify immediately so playlists start silently in the background.
+            suppressSpotifyUntil = Date().addingTimeInterval(isSpotifyRunning() ? 2.0 : 6.0)
+        }
+
         if isSpotifyRunning() {
-            scriptQueue.async {
+            scriptQueue.async { [weak self] in
                 let script = NSAppleScript(source: "tell application \"Spotify\" to play track \"\(safeURI)\"")
                 var err: NSDictionary?
                 script?.executeAndReturnError(&err)
+                DispatchQueue.main.async {
+                    guard let self, !spotifyWasFrontmost else { return }
+                    self.hideSpotifyAndRestoreFocus()
+                    self.scheduleSpotifyHidePass(delays: [0.06, 0.18, 0.45, 0.9])
+                }
             }
             return
         }
-        // Launch Spotify hidden in the background so you don't need to open its window.
+
+        // Launch Spotify minimized/hidden in the background, then start the playlist without showing its window.
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.spotifyBundleID) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = false
             config.hides = true
-            NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, _ in
-                self?.scriptQueue.asyncAfter(deadline: .now() + 2.5) {
+            config.arguments = ["--minimized"]
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if !spotifyWasFrontmost {
+                        self.hideSpotifyAndRestoreFocus(app)
+                        self.scheduleSpotifyHidePass(delays: [0.25, 0.7, 1.4])
+                    }
+                }
+                self?.scriptQueue.asyncAfter(deadline: .now() + 2.2) { [weak self] in
                     let script = NSAppleScript(source: "tell application \"Spotify\" to play track \"\(safeURI)\"")
                     var err: NSDictionary?
                     script?.executeAndReturnError(&err)
+                    DispatchQueue.main.async {
+                        guard let self, !spotifyWasFrontmost else { return }
+                        self.hideSpotifyAndRestoreFocus(app)
+                        self.scheduleSpotifyHidePass(delays: [0.08, 0.25, 0.6, 1.2])
+                    }
                 }
             }
         }
@@ -1558,6 +1636,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            let front = NSWorkspace.shared.frontmostApplication
+            if front?.bundleIdentifier != Bundle.main.bundleIdentifier {
+                PlaybackMonitor.shared.appBeforePopover = front
+            }
             popoverVC.popoverWillOpen()
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
