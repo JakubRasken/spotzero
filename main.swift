@@ -1600,6 +1600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var eventMonitor: Any?
     private var keyMonitor: Any?
     private var noAppNapActivity: NSObjectProtocol?
+    private var lastCloseTime: CFAbsoluteTime = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent macOS App Nap from throttling popover wake latency.
@@ -1619,7 +1620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         popover.behavior = .applicationDefined
-        popover.animates = false
+        popover.animates = true
         popover.contentSize = NSSize(width: 356, height: 406)
         popover.contentViewController = popoverVC
         popover.delegate = self
@@ -1681,6 +1682,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            // Debounce double-toggle if a close just occurred on the same click.
+            if CFAbsoluteTimeGetCurrent() - lastCloseTime < 0.15 {
+                return
+            }
             let front = NSWorkspace.shared.frontmostApplication
             if front?.bundleIdentifier != Bundle.main.bundleIdentifier {
                 PlaybackMonitor.shared.appBeforePopover = front
@@ -1694,6 +1699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        lastCloseTime = CFAbsoluteTimeGetCurrent()
         popoverVC.popoverDidClose()
         stopOutsideClickMonitor()
     }
@@ -1701,9 +1707,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func startOutsideClickMonitor() {
         stopOutsideClickMonitor()
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            if let self, self.popover.isShown {
-                self.popover.performClose(nil)
+            guard let self, self.popover.isShown else { return }
+            // Ignore clicks landing on the status bar item itself — statusItemClicked handles toggling it.
+            let mouseLoc = NSEvent.mouseLocation
+            if let btnWindow = self.statusItem.button?.window, btnWindow.frame.contains(mouseLoc) {
+                return
             }
+            self.popover.performClose(nil)
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53, let self, self.popover.isShown {
