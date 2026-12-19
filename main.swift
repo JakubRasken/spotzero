@@ -1181,7 +1181,7 @@ final class PopoverViewController: NSViewController {
         openSpotifyButton.isBordered = false
         openSpotifyButton.title = ""
         openSpotifyButton.imagePosition = .imageOnly
-        openSpotifyButton.image = makeSpotifyLogoImage(size: 17)
+        openSpotifyButton.image = makeSpotifyLogoImage(size: 16)
         openSpotifyButton.contentTintColor = .secondaryLabelColor
         openSpotifyButton.target = self
         openSpotifyButton.action = #selector(openPlayerClicked)
@@ -1251,39 +1251,37 @@ final class PopoverViewController: NSViewController {
     }
 
     private func makeSpotifyLogoImage(size: CGFloat) -> NSImage {
-        let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
-            let insetRect = rect.insetBy(dx: 0.6, dy: 0.6)
-            NSColor.black.setFill()
-            NSBezierPath(ovalIn: insetRect).fill()
-
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return true }
             ctx.saveGState()
+            ctx.scaleBy(x: rect.width / 24.0, y: rect.height / 24.0)
+
+            // Outer circle
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.fillEllipse(in: CGRect(x: 0.8, y: 0.8, width: 22.4, height: 22.4))
+
+            // Three concentric circular arcs rotated subtly clockwise (official Spotify mark)
+            ctx.translateBy(x: 12.0, y: 12.0)
+            ctx.rotate(by: 7.5 * .pi / 180.0)
+            ctx.translateBy(x: -12.0, y: -12.0)
+
             ctx.setBlendMode(.clear)
             ctx.setLineCap(.round)
 
-            let w = rect.width
-            let h = rect.height
-
-            // Top wave
-            ctx.setLineWidth(w * 0.105)
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: w * 0.23, y: h * 0.62))
-            ctx.addQuadCurve(to: CGPoint(x: w * 0.78, y: h * 0.56), control: CGPoint(x: w * 0.52, y: h * 0.72))
-            ctx.strokePath()
-
-            // Middle wave
-            ctx.setLineWidth(w * 0.092)
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: w * 0.27, y: h * 0.45))
-            ctx.addQuadCurve(to: CGPoint(x: w * 0.73, y: h * 0.40), control: CGPoint(x: w * 0.51, y: h * 0.54))
-            ctx.strokePath()
-
-            // Bottom wave
-            ctx.setLineWidth(w * 0.082)
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: w * 0.31, y: h * 0.30))
-            ctx.addQuadCurve(to: CGPoint(x: w * 0.68, y: h * 0.26), control: CGPoint(x: w * 0.50, y: h * 0.37))
-            ctx.strokePath()
+            let arcCenter = CGPoint(x: 12.0, y: 31.5)
+            let arcs: [(r: CGFloat, halfDeg: CGFloat, lw: CGFloat)] = [
+                (23.0, 17.5, 2.15),
+                (19.3, 16.5, 1.80),
+                (15.8, 15.2, 1.50),
+            ]
+            for a in arcs {
+                ctx.setLineWidth(a.lw)
+                let start = (-90.0 - a.halfDeg) * .pi / 180.0
+                let end = (-90.0 + a.halfDeg) * .pi / 180.0
+                ctx.beginPath()
+                ctx.addArc(center: arcCenter, radius: a.r, startAngle: start, endAngle: end, clockwise: false)
+                ctx.strokePath()
+            }
 
             ctx.restoreGState()
             return true
