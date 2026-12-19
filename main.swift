@@ -1679,7 +1679,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var eventMonitor: Any?
     private var keyMonitor: Any?
     private var noAppNapActivity: NSObjectProtocol?
-    private var lastCloseTime: CFAbsoluteTime = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent macOS App Nap from throttling popover wake latency.
@@ -1761,10 +1760,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            // Debounce double-toggle if a close just occurred on the same click.
-            if CFAbsoluteTimeGetCurrent() - lastCloseTime < 0.15 {
-                return
-            }
             let front = NSWorkspace.shared.frontmostApplication
             if front?.bundleIdentifier != Bundle.main.bundleIdentifier {
                 PlaybackMonitor.shared.appBeforePopover = front
@@ -1778,7 +1773,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        lastCloseTime = CFAbsoluteTimeGetCurrent()
         popoverVC.popoverDidClose()
         stopOutsideClickMonitor()
     }
