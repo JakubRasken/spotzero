@@ -42,6 +42,12 @@ final class SpotifyPlaylistStore {
     private var lastLogStamp: String = ""
     private var lastLogScan = LDBFileScan()
     private var oembedTitleOverrides: [String: String] = [:]
+    private lazy var playlistDiskDir: URL = {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("com.local.SpotMenuLite/playlists", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
 
     private init() {
         coverCache.countLimit = 24
@@ -93,6 +99,20 @@ final class SpotifyPlaylistStore {
             if self.inFlightCovers.contains(playlist.id) { return }
             self.inFlightCovers.insert(playlist.id)
 
+            // 1) Instant disk cache hit (< 1 ms across restarts)
+            let imgDiskURL = self.playlistDiskDir.appendingPathComponent("\(playlist.id).jpg")
+            let titleDiskURL = self.playlistDiskDir.appendingPathComponent("\(playlist.id).txt")
+            let savedTitle = try? String(contentsOf: titleDiskURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = try? Data(contentsOf: imgDiskURL),
+               let colorImg = NSImage(data: data) {
+                let grayImg = Self.makeGrayscale(colorImg) ?? colorImg
+                let pair = PlaylistCoverPair(color: colorImg, gray: grayImg)
+                self.coverCache.setObject(pair, forKey: playlist.id as NSString)
+                self.inFlightCovers.remove(playlist.id)
+                DispatchQueue.main.async { completion(playlist.id, pair, savedTitle) }
+                return
+            }
+
             if let urlStr = playlist.imageURL, let url = URL(string: urlStr) {
                 self.downloadCoverPair(from: url, id: playlist.id) { pair in
                     if let pair {
@@ -124,6 +144,8 @@ final class SpotifyPlaylistStore {
                 if let title, !title.isEmpty {
                     self.queue.async {
                         self.oembedTitleOverrides[id] = title
+                        let titleDiskURL = self.playlistDiskDir.appendingPathComponent("\(id).txt")
+                        try? title.write(to: titleDiskURL, atomically: true, encoding: .utf8)
                         for idx in self.cachedPlaylists.indices where self.cachedPlaylists[idx].id == id {
                             if self.cachedPlaylists[idx].name == "Playlist" {
                                 self.cachedPlaylists[idx].name = title
@@ -155,6 +177,10 @@ final class SpotifyPlaylistStore {
             guard ok, let data, let colorImg = NSImage(data: data) else {
                 completion(nil)
                 return
+            }
+            if let self {
+                let imgDiskURL = self.playlistDiskDir.appendingPathComponent("\(id).jpg")
+                try? data.write(to: imgDiskURL, options: .atomic)
             }
             // Pre-render grayscale off the main thread once!
             let grayImg = Self.makeGrayscale(colorImg) ?? colorImg

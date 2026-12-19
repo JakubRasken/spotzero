@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import QuartzCore
 import ServiceManagement
 
@@ -118,8 +119,15 @@ final class PlaybackMonitor {
     var onStateChange: ((TrackState) -> Void)?
 
     private let scriptQueue = DispatchQueue(label: "com.local.spotmenulite.script", qos: .userInitiated)
+    private let artworkQueue = DispatchQueue(label: "com.local.spotmenulite.artwork", qos: .userInitiated)
     private let artworkCache = NSCache<NSString, NSImage>()
-    private var inFlightArtworkID: String?
+    private var artworkCallbacks: [String: [(NSImage?) -> Void]] = [:]
+    private lazy var artworkDiskDir: URL = {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("com.local.SpotMenuLite/covers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
 
     // Pre-compiled AppleScripts (compiled lazily ONCE, never in a timer!)
     private var compiledPlayPauseSpotify: NSAppleScript?
@@ -147,7 +155,7 @@ final class PlaybackMonitor {
     }
 
     private init() {
-        artworkCache.countLimit = 30
+        artworkCache.countLimit = 80
     }
 
     func start() {
@@ -347,6 +355,10 @@ final class PlaybackMonitor {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.state = newState
+            // Event-driven background prefetch on track change so artwork is already in RAM before popover opens.
+            if newState.hasTrack, self.cachedArtwork(for: newState) == nil {
+                self.fetchArtworkIfNeeded(for: newState) { _, _ in }
+            }
             self.onStateChange?(newState)
         }
     }
@@ -596,44 +608,110 @@ final class PlaybackMonitor {
         }
     }
 
-    // MARK: Lazy Artwork Fetch (Only when Popover is visible!)
+    // MARK: Instant Artwork Pipeline (RAM + Album-Keyed Disk Cache + Event-Driven Prefetch)
 
-    func cachedArtwork(for trackID: String) -> NSImage? {
-        guard !trackID.isEmpty else { return nil }
-        return artworkCache.object(forKey: trackID as NSString)
+    func artworkKey(for track: TrackState) -> String {
+        let album = track.album.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !album.isEmpty {
+            return "alb:\(artist)|\(album)"
+        }
+        return track.trackID
+    }
+
+    func cachedArtwork(for track: TrackState) -> NSImage? {
+        let key = artworkKey(for: track)
+        guard !key.isEmpty else { return nil }
+        return artworkCache.object(forKey: key as NSString)
     }
 
     func fetchArtworkIfNeeded(for track: TrackState, completion: @escaping (String, NSImage?) -> Void) {
+        let key = artworkKey(for: track)
         let id = track.trackID
-        guard !id.isEmpty else {
+        guard !key.isEmpty else {
             completion(id, nil)
             return
         }
-        if let cached = artworkCache.object(forKey: id as NSString) {
+        if let cached = artworkCache.object(forKey: key as NSString) {
             completion(id, cached)
             return
         }
-        if inFlightArtworkID == id { return }
-        inFlightArtworkID = id
 
-        // 1) Try Spotify oEmbed first (doesn't wake Spotify or need Automation permission!)
-        if let openURL = spotifyWebURL(from: id),
-           let encoded = openURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let oembedURL = URL(string: "https://open.spotify.com/oembed?url=\(encoded)") {
-            URLSession.shared.dataTask(with: oembedURL) { [weak self] data, _, _ in
-                guard let self else { return }
-                if let data,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let thumb = json["thumbnail_url"] as? String,
-                   let imgURL = URL(string: thumb) {
-                    self.downloadImage(from: imgURL, trackID: id, completion: completion)
-                } else {
-                    self.fetchArtworkURLViaAppleScript(trackID: id, completion: completion)
-                }
-            }.resume()
-        } else {
-            fetchArtworkURLViaAppleScript(trackID: id, completion: completion)
+        let deliver: (NSImage?) -> Void = { img in completion(id, img) }
+        if artworkCallbacks[key] != nil {
+            artworkCallbacks[key]?.append(deliver)
+            return
         }
+        artworkCallbacks[key] = [deliver]
+
+        let diskURL = diskFileURL(forKey: key)
+        artworkQueue.async { [weak self] in
+            guard let self else { return }
+
+            // 1) Instant disk cache hit (< 1 ms, survives restarts & covers entire albums!)
+            if let data = try? Data(contentsOf: diskURL),
+               let decoded = Self.decodeCoverImage(from: data) {
+                self.finishArtworkFetch(key: key, image: decoded)
+                return
+            }
+
+            // 2) Spotify oEmbed (fast 300px JPEG, zero Automation wake)
+            if let openURL = self.spotifyWebURL(from: id),
+               let encoded = openURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+               let oembedURL = URL(string: "https://open.spotify.com/oembed?url=\(encoded)") {
+                URLSession.shared.dataTask(with: oembedURL) { [weak self] data, _, _ in
+                    guard let self else { return }
+                    if let data,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let thumb = json["thumbnail_url"] as? String,
+                       let imgURL = URL(string: thumb) {
+                        self.downloadImage(from: imgURL, key: key, diskURL: diskURL)
+                    } else {
+                        self.fetchArtworkURLViaAppleScript(key: key, diskURL: diskURL)
+                    }
+                }.resume()
+            } else {
+                self.fetchArtworkURLViaAppleScript(key: key, diskURL: diskURL)
+            }
+        }
+    }
+
+    private func finishArtworkFetch(key: String, image: NSImage?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let image {
+                self.artworkCache.setObject(image, forKey: key as NSString)
+            }
+            let callbacks = self.artworkCallbacks.removeValue(forKey: key) ?? []
+            for cb in callbacks {
+                cb(image)
+            }
+        }
+    }
+
+    private func diskFileURL(forKey key: String) -> URL {
+        // Stable FNV-1a 64-bit hash filename
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return artworkDiskDir.appendingPathComponent(String(format: "%016llx.jpg", hash))
+    }
+
+    /// Decodes & downscales JPEG off the main thread to 392x392 (196pt @2x) so painting is instant.
+    private static func decodeCoverImage(from data: Data) -> NSImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 392,
+        ]
+        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        return NSImage(cgImage: cgImg, size: NSSize(width: 196, height: 196))
     }
 
     private func spotifyWebURL(from trackID: String) -> String? {
@@ -646,12 +724,9 @@ final class PlaybackMonitor {
         return "https://open.spotify.com/\(kind)/\(code)"
     }
 
-    private func fetchArtworkURLViaAppleScript(trackID: String, completion: @escaping (String, NSImage?) -> Void) {
+    private func fetchArtworkURLViaAppleScript(key: String, diskURL: URL) {
         guard isSpotifyRunning() else {
-            DispatchQueue.main.async { [weak self] in
-                self?.inFlightArtworkID = nil
-                completion(trackID, nil)
-            }
+            finishArtworkFetch(key: key, image: nil)
             return
         }
         scriptQueue.async { [weak self] in
@@ -660,26 +735,25 @@ final class PlaybackMonitor {
             var err: NSDictionary?
             if let urlStr = script?.executeAndReturnError(&err).stringValue,
                let url = URL(string: urlStr) {
-                self.downloadImage(from: url, trackID: trackID, completion: completion)
+                self.downloadImage(from: url, key: key, diskURL: diskURL)
             } else {
-                DispatchQueue.main.async {
-                    self.inFlightArtworkID = nil
-                    completion(trackID, nil)
-                }
+                self.finishArtworkFetch(key: key, image: nil)
             }
         }
     }
 
-    private func downloadImage(from url: URL, trackID: String, completion: @escaping (String, NSImage?) -> Void) {
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            let image = data.flatMap { NSImage(data: $0) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.inFlightArtworkID = nil
-                if let image {
-                    self.artworkCache.setObject(image, forKey: trackID as NSString)
-                }
-                completion(trackID, image)
+    private func downloadImage(from url: URL, key: String, diskURL: URL) {
+        URLSession.shared.dataTask(with: url) { [weak self] data, resp, _ in
+            guard let self else { return }
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            guard ok, let data else {
+                self.finishArtworkFetch(key: key, image: nil)
+                return
+            }
+            self.artworkQueue.async {
+                try? data.write(to: diskURL, options: .atomic)
+                let decoded = Self.decodeCoverImage(from: data)
+                self.finishArtworkFetch(key: key, image: decoded)
             }
         }.resume()
     }
@@ -1379,16 +1453,21 @@ final class PopoverViewController: NSViewController {
 
         if state.trackID != currentTrackID {
             currentTrackID = state.trackID
-            if let cached = PlaybackMonitor.shared.cachedArtwork(for: state.trackID) {
+            if let cached = PlaybackMonitor.shared.cachedArtwork(for: state) {
                 setArtwork(cached)
+            } else if state.hasTrack {
+                // Keep placeholder only when nothing is displayed; load immediately (disk hit <1ms).
+                if artworkView.image == nil { setArtwork(nil) }
+                loadArtwork(for: state)
             } else {
                 setArtwork(nil)
-                if popoverIsShown && state.hasTrack {
-                    loadArtwork(for: state)
-                }
             }
-        } else if popoverIsShown && state.hasTrack && PlaybackMonitor.shared.cachedArtwork(for: state.trackID) == nil {
-            loadArtwork(for: state)
+        } else if popoverIsShown && state.hasTrack {
+            if let cached = PlaybackMonitor.shared.cachedArtwork(for: state) {
+                if artworkView.image !== cached { setArtwork(cached) }
+            } else {
+                loadArtwork(for: state)
+            }
         }
 
         if popoverIsShown {
