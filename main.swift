@@ -136,8 +136,13 @@ final class PlaybackMonitor {
     private var isSendingVolume = false
 
     weak var appBeforePopover: NSRunningApplication?
+    var isPopoverOpen: (() -> Bool)?
     private var suppressSpotifyUntil: Date = .distantPast
     private var restoreAppAfterSuppress: NSRunningApplication?
+
+    var isSuppressingSpotify: Bool {
+        Date() < suppressSpotifyUntil
+    }
 
     private init() {
         artworkCache.countLimit = 30
@@ -306,10 +311,12 @@ final class PlaybackMonitor {
     private func hideSpotifyAndRestoreFocus(_ spotifyApp: NSRunningApplication? = nil) {
         let target = spotifyApp ?? NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotifyBundleID).first
         target?.hide()
-        if let restore = restoreAppAfterSuppress,
-           !restore.isTerminated,
-           restore.bundleIdentifier != Self.spotifyBundleID,
-           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.spotifyBundleID {
+        if isPopoverOpen?() == true {
+            NSApp.activate(ignoringOtherApps: true)
+        } else if let restore = restoreAppAfterSuppress,
+                  !restore.isTerminated,
+                  restore.bundleIdentifier != Self.spotifyBundleID,
+                  NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.spotifyBundleID {
             restore.activate(options: [])
         }
     }
@@ -1585,6 +1592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let popover = NSPopover()
     private let popoverVC = PopoverViewController()
     private var eventMonitor: Any?
+    private var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1595,7 +1603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.imagePosition = .imageLeading
         }
 
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
         popover.animates = true
         popover.contentSize = NSSize(width: 356, height: 406)
         popover.contentViewController = popoverVC
@@ -1607,13 +1615,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             name: AppSettings.changedNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppResignedActive),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
 
+        PlaybackMonitor.shared.isPopoverOpen = { [weak self] in
+            self?.popover.isShown ?? false
+        }
         PlaybackMonitor.shared.onStateChange = { [weak self] state in
             self?.renderStatusItem(for: state)
             self?.popoverVC.update(with: state, popoverIsShown: self?.popover.isShown ?? false)
         }
         PlaybackMonitor.shared.start()
         renderStatusItem(for: PlaybackMonitor.shared.state)
+    }
+
+    @objc private func handleAppResignedActive() {
+        guard popover.isShown else { return }
+        if PlaybackMonitor.shared.isSuppressingSpotify {
+            return
+        }
+        popover.performClose(nil)
     }
 
     @objc private func handleSettingsChanged() {
@@ -1659,12 +1684,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.popover.performClose(nil)
             }
         }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, let self, self.popover.isShown {
+                self.popover.performClose(nil)
+                return nil
+            }
+            return event
+        }
     }
 
     private func stopOutsideClickMonitor() {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
+        }
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
         }
     }
 
