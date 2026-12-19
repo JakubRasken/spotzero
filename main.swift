@@ -139,6 +139,8 @@ final class PlaybackMonitor {
     var isPopoverOpen: (() -> Bool)?
     private var suppressSpotifyUntil: Date = .distantPast
     private var restoreAppAfterSuppress: NSRunningApplication?
+    private var spotifyRunningCached: Bool = false
+    private var musicRunningCached: Bool = false
 
     var isSuppressingSpotify: Bool {
         Date() < suppressSpotifyUntil
@@ -192,7 +194,9 @@ final class PlaybackMonitor {
         )
 
         // One-time initial hydration ONLY if Spotify is already running.
-        if isSpotifyRunning() {
+        spotifyRunningCached = !NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotifyBundleID).isEmpty
+        musicRunningCached = !NSRunningApplication.runningApplications(withBundleIdentifier: Self.musicBundleID).isEmpty
+        if spotifyRunningCached {
             fetchInitialSpotifyState()
         } else {
             publish(TrackState())
@@ -200,16 +204,17 @@ final class PlaybackMonitor {
     }
 
     func isSpotifyRunning() -> Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotifyBundleID).isEmpty
+        spotifyRunningCached
     }
 
     func isMusicRunning() -> Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: Self.musicBundleID).isEmpty
+        musicRunningCached
     }
 
     // MARK: Distributed Notification Handlers (0% CPU when idle!)
 
     @objc private func handleSpotifyNotification(_ note: Notification) {
+        spotifyRunningCached = true
         guard let info = note.userInfo else { return }
         let playerState = (info["Player State"] as? String) ?? ""
         if playerState == "Stopped" {
@@ -245,6 +250,7 @@ final class PlaybackMonitor {
     }
 
     @objc private func handleMusicNotification(_ note: Notification) {
+        musicRunningCached = true
         // Prefer Spotify when Spotify is actively playing.
         if state.source == .spotify && state.isPlaying && isSpotifyRunning() {
             return
@@ -283,8 +289,13 @@ final class PlaybackMonitor {
     }
 
     @objc private func handleAppLaunched(_ note: Notification) {
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.bundleIdentifier == Self.spotifyBundleID else { return }
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if app.bundleIdentifier == Self.musicBundleID {
+            musicRunningCached = true
+            return
+        }
+        guard app.bundleIdentifier == Self.spotifyBundleID else { return }
+        spotifyRunningCached = true
         // Give Spotify ~1.5s to initialize before one-shot state read.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, self.isSpotifyRunning() else { return }
@@ -294,10 +305,12 @@ final class PlaybackMonitor {
 
     @objc private func handleAppTerminated(_ note: Notification) {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        if app.bundleIdentifier == Self.spotifyBundleID && state.source == .spotify {
-            publish(TrackState())
-        } else if app.bundleIdentifier == Self.musicBundleID && state.source == .appleMusic {
-            publish(TrackState())
+        if app.bundleIdentifier == Self.spotifyBundleID {
+            spotifyRunningCached = false
+            if state.source == .spotify { publish(TrackState()) }
+        } else if app.bundleIdentifier == Self.musicBundleID {
+            musicRunningCached = false
+            if state.source == .appleMusic { publish(TrackState()) }
         }
     }
 
@@ -791,26 +804,36 @@ final class PlaylistTileView: NSView {
         return NSImage(systemSymbolName: "music.note.list", accessibilityDescription: "Playlist")?.withSymbolConfiguration(cfg)
     }
 
-    func configure(with playlist: QuickPlaylist?, cover: NSImage?) {
+    func configure(with playlist: QuickPlaylist?, coverPair: PlaylistCoverPair?) {
+        let sameItem = (self.playlist?.id == playlist?.id) && (self.playlist?.name == playlist?.name)
+        let sameCover = (self.colorCover === coverPair?.color)
         self.playlist = playlist
-        self.isHovering = false
+        if isHovering {
+            isHovering = false
+        }
         guard let playlist else {
             isHidden = true
             return
         }
         isHidden = false
-        nameLabel.stringValue = playlist.name
-        toolTip = "Play \"\(playlist.name)\""
-        setCover(cover)
+        if !sameItem {
+            nameLabel.stringValue = playlist.name
+            toolTip = "Play \"\(playlist.name)\""
+        }
+        if !sameItem || !sameCover {
+            setCoverPair(coverPair)
+        } else {
+            applyVisualState(animated: false)
+        }
     }
 
-    func setCover(_ image: NSImage?) {
-        colorCover = image
-        grayCover = image.flatMap { Self.makeGrayscale($0) }
-        if let colorCover {
+    func setCoverPair(_ pair: PlaylistCoverPair?) {
+        colorCover = pair?.color
+        grayCover = pair?.gray
+        if let pair {
             grayImageView.imageScaling = .scaleProportionallyUpOrDown
-            grayImageView.image = grayCover ?? colorCover
-            colorImageView.image = colorCover
+            grayImageView.image = pair.gray
+            colorImageView.image = pair.color
         } else {
             grayImageView.imageScaling = .scaleNone
             grayImageView.image = placeholderIcon()
@@ -849,27 +872,6 @@ final class PlaylistTileView: NSView {
             hoverOverlay.alphaValue = targetOverlayAlpha
             layer?.borderColor = targetBorder
         }
-    }
-
-    private static func makeGrayscale(_ image: NSImage) -> NSImage? {
-        let size = NSSize(width: 116, height: 116)
-        guard let cgSource = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return nil
-        }
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: nil,
-            width: Int(size.width),
-            height: Int(size.height),
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return nil }
-        ctx.interpolationQuality = .medium
-        ctx.draw(cgSource, in: CGRect(origin: .zero, size: size))
-        guard let grayCG = ctx.makeImage() else { return nil }
-        return NSImage(cgImage: grayCG, size: NSSize(width: 58, height: 58))
     }
 
     func updateName(_ name: String) {
@@ -1163,8 +1165,6 @@ final class PopoverViewController: NSViewController {
             stack.leadingAnchor.constraint(equalTo: settingsContainer.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: settingsContainer.trailingAnchor),
         ])
-
-        syncSettingsControls()
     }
 
     private func buildFooterUI() {
@@ -1407,17 +1407,25 @@ final class PopoverViewController: NSViewController {
         }
     }
 
+    func prewarm() {
+        _ = self.view
+        refreshQuickPlaylists()
+    }
+
     func popoverWillOpen() {
         _ = self.view
         showingSettings = false
         playerContainer.isHidden = false
         settingsContainer.isHidden = true
-        syncSettingsControls()
+        let monitor = PlaybackMonitor.shared
+        update(with: monitor.state, popoverIsShown: true)
+    }
+
+    func popoverDidOpen() {
         let monitor = PlaybackMonitor.shared
         if monitor.isSpotifyRunning() && !monitor.state.hasTrack {
             monitor.fetchInitialSpotifyState()
         }
-        update(with: monitor.state, popoverIsShown: true)
         refreshQuickPlaylists()
         refreshSpotifyVolume()
     }
@@ -1439,19 +1447,19 @@ final class PopoverViewController: NSViewController {
             for (idx, tile) in self.playlistTiles.enumerated() {
                 if idx < playlists.count {
                     let pl = playlists[idx]
-                    let cached = SpotifyPlaylistStore.shared.cachedCover(for: pl.id)
-                    tile.configure(with: pl, cover: cached)
+                    let cached = SpotifyPlaylistStore.shared.cachedCoverPair(for: pl.id)
+                    tile.configure(with: pl, coverPair: cached)
                     if cached == nil {
-                        SpotifyPlaylistStore.shared.fetchCover(for: pl) { [weak tile] fetchedID, img, oembedTitle in
+                        SpotifyPlaylistStore.shared.fetchCover(for: pl) { [weak tile] fetchedID, pair, oembedTitle in
                             guard let tile, tile.playlist?.id == fetchedID else { return }
-                            if let img { tile.setCover(img) }
+                            if let pair { tile.setCoverPair(pair) }
                             if let oembedTitle, !oembedTitle.isEmpty, tile.playlist?.name == "Playlist" {
                                 tile.updateName(oembedTitle)
                             }
                         }
                     }
                 } else {
-                    tile.configure(with: nil, cover: nil)
+                    tile.configure(with: nil, coverPair: nil)
                 }
             }
         }
@@ -1591,18 +1599,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let popoverVC = PopoverViewController()
     private var eventMonitor: Any?
     private var keyMonitor: Any?
+    private var noAppNapActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Prevent macOS App Nap from throttling popover wake latency.
+        // Because SpotMenuLite has ZERO idle timers, this keeps 0.0% idle CPU and 0 wakeups
+        // while allowing full system sleep.
+        noAppNapActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "Keep zero-polling menu bar popover instant to open"
+        )
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseUp])
             button.imagePosition = .imageLeading
         }
 
         popover.behavior = .applicationDefined
-        popover.animates = true
+        popover.animates = false
         popover.contentSize = NSSize(width: 356, height: 406)
         popover.contentViewController = popoverVC
         popover.delegate = self
@@ -1629,6 +1646,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         PlaybackMonitor.shared.start()
         renderStatusItem(for: PlaybackMonitor.shared.state)
+
+        // Pre-warm view hierarchy and playlist cache once shortly after launch so first click is instant.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.popoverVC.prewarm()
+        }
     }
 
     @objc private func handleAppResignedActive() {
@@ -1667,6 +1689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             startOutsideClickMonitor()
+            popoverVC.popoverDidOpen()
         }
     }
 

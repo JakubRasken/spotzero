@@ -22,6 +22,8 @@
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppSleepDisabled</key>
+    <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>SpotMenuLite uses Apple Events only when you click playback controls or seek inside Spotify.</string>
     <key>NSHighResolutionCapable</key>
